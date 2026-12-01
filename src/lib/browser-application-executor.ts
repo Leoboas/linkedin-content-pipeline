@@ -8,6 +8,24 @@ const TOKEN_TTL_MS = 30 * 60 * 1000;
 const browserStates = new Set(["BROWSER_QUEUED", "BROWSER_READY", "BROWSER_FILLING", "BROWSER_FILLED", "BROWSER_SUBMITTING", "CONFIRMED", "NEEDS_ACTION", "UNCERTAIN"]);
 type Json = Prisma.InputJsonValue;
 
+export async function expireStaleBrowserAuthorizations(applicationId?: string) {
+  const now = new Date();
+  return prisma.applicationSubmission.updateMany({
+    where: {
+      executorMode: "ASSISTED_BROWSER",
+      state: { in: ["BROWSER_QUEUED", "BROWSER_READY"] },
+      executorTokenExpiresAt: { lt: now },
+      executorClaimedAt: null,
+      ...(applicationId ? { applicationId } : {}),
+    },
+    data: {
+      state: "NEEDS_ACTION",
+      reason: "A autorizacao Chrome expirou antes de o formulario ser aberto. Revise e clique em Reabrir no Chrome para emitir uma nova credencial.",
+      executorCompletedAt: now,
+    },
+  });
+}
+
 function tokenHash(token: string) { return createHash("sha256").update(token).digest("hex"); }
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -59,6 +77,7 @@ function contactFromProfileJson() {
 export async function authorizeBrowserSubmission(kitId: string, profileId: string, options?: { renew?: boolean }) {
   const kit = await prisma.applicationKit.findFirst({ where: { id: kitId, application: { profileId } }, include: { application: { include: { job: true } } } });
   if (!kit) throw new Error("Kit não encontrado.");
+  await expireStaleBrowserAuthorizations(kit.applicationId);
   const latest = await prisma.applicationKit.findFirst({ where: { applicationId: kit.applicationId }, orderBy: { version: "desc" }, select: { id: true } });
   if (latest?.id !== kit.id) throw new Error("O pacote mudou; atualize a revisão antes de autorizar.");
   requireUrl(kit.application.job.url);
@@ -83,7 +102,16 @@ export async function authorizeBrowserSubmission(kitId: string, profileId: strin
     await tx.$queryRaw`SELECT id FROM "JobApplication" WHERE id = ${kit.applicationId}::uuid FOR UPDATE`;
     const current = await tx.applicationKit.findUnique({ where: { id: kit.id } });
     const currentLatest = await tx.applicationKit.findFirst({ where: { applicationId: kit.applicationId }, orderBy: { version: "desc" }, select: { id: true } });
-    const active = await tx.applicationSubmission.findFirst({ where: { applicationId: kit.applicationId, state: { in: ["BROWSER_QUEUED", "BROWSER_READY", "BROWSER_FILLING", "BROWSER_FILLED", "BROWSER_SUBMITTING", "UNCERTAIN", "CONFIRMED"] } }, select: { id: true } });
+    const active = await tx.applicationSubmission.findFirst({
+      where: {
+        applicationId: kit.applicationId,
+        OR: [
+          { state: { in: ["BROWSER_FILLING", "BROWSER_FILLED", "BROWSER_SUBMITTING", "UNCERTAIN", "CONFIRMED"] } },
+          { state: { in: ["BROWSER_QUEUED", "BROWSER_READY"] }, executorTokenExpiresAt: { gt: new Date() } },
+        ],
+      },
+      select: { id: true },
+    });
     if (!current || current.reviewStatus !== "NEEDS_REVIEW" || currentLatest?.id !== kit.id) throw new Error("O pacote mudou; atualize a revisão antes de autorizar.");
     if (active) throw new Error("Esta vaga já possui uma execução de navegador ativa, incerta ou confirmada.");
     const created = await tx.applicationSubmission.create({ data: {

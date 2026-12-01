@@ -3,7 +3,7 @@ import { runCareerScan } from "@/lib/career-engine";
 import { prepareApplicationKit } from "@/lib/career-application-kit";
 import type { CareerSourceKey } from "@/lib/job-source-connectors";
 import { dispatchSubmission, processSubmission } from "@/lib/career-submission";
-import { markBrowserExecutorReady } from "@/lib/browser-application-executor";
+import { expireStaleBrowserAuthorizations, markBrowserExecutorReady } from "@/lib/browser-application-executor";
 import { prisma } from "@/lib/prisma";
 
 export const careerSearchPipeline = inngest.createFunction(
@@ -68,9 +68,10 @@ export const recoverCareerSubmissionOutbox = inngest.createFunction(
     for (const item of pending) await dispatchSubmission(item.id);
     const pendingBrowser = await prisma.applicationSubmission.findMany({ where: { executorMode: "ASSISTED_BROWSER", state: "BROWSER_QUEUED" }, select: { id: true }, take: 25 });
     for (const item of pendingBrowser) await inngest.send({ id: `browser-application:${item.id}`, name: "career/application.browser.requested", data: { submissionId: item.id } });
+    const expiredBrowser = await expireStaleBrowserAuthorizations();
     // A crash after the portal request started cannot be retried safely.
     await prisma.applicationSubmission.updateMany({ where: { state: "SUBMITTING", submittingAt: { lt: cutoff } }, data: { state: "UNCERTAIN", reason: "O resultado do envio não foi confirmado. Confira o portal antes de tentar novamente." } });
     await prisma.applicationSubmission.updateMany({ where: { state: "FILLING", startedAt: { lt: cutoff } }, data: { state: "NEEDS_ACTION", reason: "A preparação foi interrompida antes do envio; revise o pacote." } });
-    return { pending: pending.length, pendingBrowser: pendingBrowser.length };
+    return { pending: pending.length, pendingBrowser: pendingBrowser.length, expiredBrowser: expiredBrowser.count };
   }),
 );
