@@ -18,20 +18,36 @@
     }
   });
   const handoffResult = (payload) => window.postMessage({ type: "PIPELINEPOST_BROWSER_APPLICATION_HANDOFF_RESULT", payload }, location.origin);
+  const extensionProbe = () => window.postMessage({ type: "PIPELINEPOST_EXTENSION_PONG", payload: { ok: true, version: globalThis.chrome?.runtime?.getManifest?.().version ?? "unknown" } }, location.origin);
+  const log = (stage, detail, submissionId) => {
+    void extensionMessage({ type: "PIPELINEPOST_LOG", stage, detail, submissionId }).catch(() => {});
+  };
   const extensionReloadMessage = "A extensao foi recarregada. Atualize esta pagina do painel e tente novamente.";
   const dashboard = location.hostname.endsWith("vercel.app") && location.pathname.startsWith("/career");
   if (dashboard) {
     window.addEventListener("message", (event) => {
-      if (event.source !== window || event.origin !== location.origin || event.data?.type !== "PIPELINEPOST_BROWSER_APPLICATION_AUTHORIZED") return;
+      if (event.source !== window || event.origin !== location.origin) return;
+      if (event.data?.type === "PIPELINEPOST_EXTENSION_PING") {
+        extensionProbe();
+        log("DASHBOARD_PROBE_OK", "Dashboard detectou o content script da extensao.");
+        return;
+      }
+      if (event.data?.type !== "PIPELINEPOST_BROWSER_APPLICATION_AUTHORIZED") return;
+      log("DASHBOARD_HANDOFF_RECEIVED", "Dashboard enviou uma autorizacao para a extensao.", event.data.payload?.submissionId);
       void extensionMessage({ type: "PIPELINEPOST_STORE_AUTHORIZATION", payload: event.data.payload })
-        .then((result) => handoffResult(result ?? { ok: false, error: "A extensao nao confirmou o recebimento." }))
-        .catch((error) => handoffResult({
-          ok: false,
-          error: String(error?.message ?? error).includes("invalidated") || String(error?.message ?? error).includes("EXTENSION_CONTEXT_INVALIDATED")
+        .then((result) => {
+          log("DASHBOARD_HANDOFF_CONFIRMED", "Service worker confirmou a autorizacao.", event.data.payload?.submissionId);
+          handoffResult(result ?? { ok: false, error: "A extensao nao confirmou o recebimento." });
+        })
+        .catch((error) => {
+          const message = String(error?.message ?? error).includes("invalidated") || String(error?.message ?? error).includes("EXTENSION_CONTEXT_INVALIDATED")
             ? extensionReloadMessage
-            : String(error?.message ?? error),
-        }));
+            : String(error?.message ?? error);
+          log("DASHBOARD_HANDOFF_FAILED", message, event.data.payload?.submissionId);
+          handoffResult({ ok: false, error: message });
+        });
     });
+    log("DASHBOARD_CONTENT_SCRIPT_READY", "Content script carregado na pagina do Dashboard.");
     return;
   }
 
@@ -108,7 +124,12 @@
       // A recarga da extensao invalida o script injetado nesta pagina. Nao tente preencher nada.
       return;
     }
-    if (!session || normalized(session.destinationUrl) !== normalized(location.href)) return;
+    if (!session) return;
+    if (normalized(session.destinationUrl) !== normalized(location.href)) {
+      log("PORTAL_URL_MISMATCH", "A pagina atual nao corresponde ao destino autorizado.", session.submissionId);
+      return;
+    }
+    log("PORTAL_EXECUTOR_STARTED", "Pagina do portal reconhecida; iniciando leitura do formulario.", session.submissionId);
     try {
       if (!(await waitForForm())) throw new Error("O portal não carregou campos de formulário a tempo.");
       const response = await fetch(`${session.apiBase}/api/career/browser-executor`, { headers: { Authorization: `Bearer ${session.token}` }, cache: "no-store" });
@@ -147,6 +168,7 @@
       for (let i = 0; i < 20; i += 1) { await sleep(1000); if (confirmationText()) return; }
       await report(session, "UNCERTAIN", "O envio foi acionado, mas a página não apresentou confirmação verificável em 20 segundos.", { url: location.href });
     } catch (error) {
+      log("PORTAL_EXECUTOR_ERROR", String(error?.message ?? error), session.submissionId);
       await report(session, "NEEDS_ACTION", String(error?.message ?? error).slice(0, 400), { url: location.href, reason: "EXECUTOR_ERROR" }).catch(() => {});
     }
   };
