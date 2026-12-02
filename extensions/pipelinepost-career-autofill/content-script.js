@@ -105,13 +105,43 @@
     applicationForms: document.querySelectorAll("#application-form, .application-form").length,
     fields: document.querySelectorAll("form input, form textarea, form select").length,
   });
+
+  // `document_idle` and DOMContentLoaded do not mean that an SPA has rendered
+  // its application form.  Wait for both the document lifecycle and a concrete
+  // form mutation, instead of attempting to fill a page on an arbitrary timer.
+  const waitForDomReady = () => {
+    if (document.readyState !== "loading") return Promise.resolve();
+    return new Promise((resolve) => {
+      document.addEventListener("DOMContentLoaded", resolve, { once: true });
+    });
+  };
+
   const waitForForm = async () => {
-    for (let i = 0; i < 90; i += 1) {
-      const snapshot = formSnapshot();
-      if (snapshot.fields > 0) return snapshot;
-      await sleep(500);
-    }
-    return null;
+    await waitForDomReady();
+    return new Promise((resolve) => {
+      let settled = false;
+      let timeoutId;
+      const finish = (snapshot) => {
+        if (settled) return;
+        settled = true;
+        observer.disconnect();
+        window.clearTimeout(timeoutId);
+        resolve(snapshot);
+      };
+      const probe = () => {
+        const snapshot = formSnapshot();
+        if (snapshot.fields > 0) finish(snapshot);
+      };
+      const observer = new MutationObserver(probe);
+
+      // Forms in Lever, Greenhouse and similar portals are often inserted only
+      // after their client-side data request completes.  The observer catches
+      // that exact rendering event without guessing a fixed "page ready" time.
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+      window.addEventListener("load", probe, { once: true });
+      timeoutId = window.setTimeout(() => finish(null), 45_000);
+      probe();
+    });
   };
   const observeCompletion = (session) => {
     let submittingReported = false;
@@ -145,6 +175,7 @@
     if (normalized(session.destinationUrl) !== normalized(location.href)) return;
     log("PORTAL_EXECUTOR_STARTED", "Pagina do portal reconhecida; iniciando leitura do formulario.", session.submissionId);
     try {
+      log("PORTAL_DOM_READY", `DOM pronto (${document.readyState}); aguardando evento de formulario.`, session.submissionId);
       const detectedForm = await waitForForm();
       if (!detectedForm) throw new Error(`O portal nao carregou campos de formulario em 45 segundos. Diagnostico: ${JSON.stringify(formSnapshot())}`);
       log("PORTAL_FORM_DETECTED", JSON.stringify(detectedForm), session.submissionId);
