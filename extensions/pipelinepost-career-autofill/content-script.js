@@ -73,7 +73,10 @@
     if (/\b(linkedin)\b/.test(label)) return candidate.linkedinUrl;
     if (/\b(github)\b/.test(label)) return candidate.githubUrl;
     if (/\b(portfolio|website|site pessoal)\b/.test(label)) return candidate.portfolioUrl;
-    if (/\b(location|ubicacion|localizacao)\b/.test(label)) return candidate.location;
+    if (/\b(location|ubicacion|localizacao|applying for)\b/.test(label)) {
+      if (/brasil|brazil/i.test(candidate.location ?? "")) return "Brazil";
+      return candidate.location;
+    }
     return undefined;
   };
   const answerFor = (payload, label) => {
@@ -95,7 +98,21 @@
   const captchaPresent = () => Boolean(document.querySelector("iframe[src*='recaptcha'], iframe[src*='hcaptcha'], [class*='captcha' i], [id*='captcha' i]"));
   const confirmationText = () => key(document.body?.innerText).match(/application (submitted|received)|thank you for applying|candidatura (enviada|recebida)|obrigado por se candidatar/)?.[0] ?? "";
   const submitButton = () => [...document.querySelectorAll("button, input[type='submit']")].find((item) => /submit|apply|enviar|candidatar/.test(key(item.textContent || item.value || item.getAttribute("aria-label"))));
-  const waitForForm = async () => { for (let i = 0; i < 24; i += 1) { if (document.querySelector("form input, form textarea, form select")) return true; await sleep(500); } return false; };
+  const formSnapshot = () => ({
+    path: `${location.hostname}${location.pathname}`,
+    readyState: document.readyState,
+    forms: document.querySelectorAll("form").length,
+    applicationForms: document.querySelectorAll("#application-form, .application-form").length,
+    fields: document.querySelectorAll("form input, form textarea, form select").length,
+  });
+  const waitForForm = async () => {
+    for (let i = 0; i < 90; i += 1) {
+      const snapshot = formSnapshot();
+      if (snapshot.fields > 0) return snapshot;
+      await sleep(500);
+    }
+    return null;
+  };
   const observeCompletion = (session) => {
     let submittingReported = false;
     const confirm = async () => {
@@ -125,13 +142,12 @@
       return;
     }
     if (!session) return;
-    if (normalized(session.destinationUrl) !== normalized(location.href)) {
-      log("PORTAL_URL_MISMATCH", "A pagina atual nao corresponde ao destino autorizado.", session.submissionId);
-      return;
-    }
+    if (normalized(session.destinationUrl) !== normalized(location.href)) return;
     log("PORTAL_EXECUTOR_STARTED", "Pagina do portal reconhecida; iniciando leitura do formulario.", session.submissionId);
     try {
-      if (!(await waitForForm())) throw new Error("O portal não carregou campos de formulário a tempo.");
+      const detectedForm = await waitForForm();
+      if (!detectedForm) throw new Error(`O portal nao carregou campos de formulario em 45 segundos. Diagnostico: ${JSON.stringify(formSnapshot())}`);
+      log("PORTAL_FORM_DETECTED", JSON.stringify(detectedForm), session.submissionId);
       const response = await fetch(`${session.apiBase}/api/career/browser-executor`, { headers: { Authorization: `Bearer ${session.token}` }, cache: "no-store" });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error ?? "Pacote indisponível.");
